@@ -11,7 +11,7 @@ No WASD or D-pad emulation: moving the cursor over a menu row focuses that exact
 - **Real OS cursor in menus:** Automatically unlocks and shows the cursor when a navigable menu opens, and restores camera lock immediately when returning to gameplay, the map, wheels, or photo mode.
 - **Direct hit-testing & controls:** Reads live `fwui` node bounds and updates `FocusController` natively on the UI thread — supports buttons, toggles, sliders/steppers (click zones + horizontal drag), and direct Settings top tab bar jumps.
 - **Smooth virtualized scrolling & grabbable scrollbar:** Scroll wheel and click-and-drag scrollbar support with serialized virtual-list recycling and hover-focus locking so the list never jumps back under your pointer while scrolling.
-- **Instant menu animations & warm transitions:** Optional toggle (`Instant menu animations`) skips menu fades, slides, and Pause → Settings curtain delays while keeping Settings streaming groups warm for fast re-opens (Map animations stay stock).
+- **Instant menu animations & warm transitions:** Enabled by default (`Instant menu animations`, toggleable in **Pause → Settings → PengVIn → Mods**) to skip menu fades, slides, and Pause → Settings curtain delays while keeping Settings streaming groups warm for fast re-opens (Map, cutscenes, and loading screens stay stock).
 - **Ultrawide aware:** Maps output pixels to the active stage coordinate space for both 16:9 and ultrawide (e.g. `3440×1440`) layouts.
 
 ## Installation (PengVIn Launcher)

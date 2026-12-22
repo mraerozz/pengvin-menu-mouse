@@ -1,5 +1,5 @@
 name = "Menu Mouse"
-version = "0.6.14"
+version = "0.6.15"
 author = "mraerozz"
 description = "Native point-and-click mouse cursor for in-game menus (Pause, Settings, Landing, Shops, Modals)."
 library = "libmenu_mouse.so"

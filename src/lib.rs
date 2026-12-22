@@ -84,13 +84,13 @@ fn is_menu_page_id(id: u64) -> bool {
 
 /// Decides whether menu animation/fade acceleration should stay active on this tick.
 /// Map always disables boost so pulsing blips/zoom stay stock; attached menu pages take
-/// precedence over `play_on` during the on-foot Pause -> Settings handoff.
+/// precedence over `play_on` during the on-foot Pause -> Settings handoff; cutscenes and
+/// loading screens (`!active && !has_menu_page && !in_grace`) stay unboosted so fades stay stock.
 fn compute_anim_boost(
     active: bool,
     has_menu_page: bool,
     play_on: bool,
     in_grace: bool,
-    paused_menu_state: bool,
     map_open: bool,
 ) -> (bool, bool) {
     if map_open {
@@ -100,7 +100,7 @@ fn compute_anim_boost(
     } else if play_on {
         (false, true)
     } else {
-        (in_grace || paused_menu_state, false)
+        (in_grace, false)
     }
 }
 
@@ -1004,6 +1004,9 @@ impl MenuMouseMod {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             *self.anim_window.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut dbg = self.debug.lock().unwrap_or_else(|e| e.into_inner());
+            dbg.active = false;
+            dbg.scrollbar = None;
             return;
         }
 
@@ -1038,14 +1041,11 @@ impl MenuMouseMod {
             || pages_top_first
                 .iter()
                 .any(|&p| fwui::read_u64(mem, p + 0x80) == Some(MAP_PAGE_ID));
-        let paused_menu_state =
-            !map_open && !flags.wheel_on && !flags.free_move_on && !pages_top_first.is_empty();
         let (anim_boost, clear_grace) = compute_anim_boost(
             active,
             has_menu_page,
             flags.play_on,
             in_grace,
-            paused_menu_state,
             map_open,
         );
         if clear_grace {
@@ -1918,7 +1918,14 @@ impl NativeMod for MenuMouseMod {
         if base == 0 {
             return Err("title base address unavailable".to_owned());
         }
-        host.log(LogLevel::Info, "menu-mouse v0.6.13 initialized (F8 toggles on/off)");
+        host.log(
+            LogLevel::Info,
+            concat!(
+                "menu-mouse v",
+                env!("CARGO_PKG_VERSION"),
+                " initialized (F8 toggles on/off)"
+            ),
+        );
         Ok(Self {
             host,
             base,
@@ -3275,6 +3282,9 @@ extern "C" fn on_enabled_change(user: usize, _id: ConfigId, val: bool) {
         if !val {
             m.set_cursor(false);
             m.release_active_key();
+            let mut dbg = m.debug.lock().unwrap_or_else(|e| e.into_inner());
+            dbg.active = false;
+            dbg.scrollbar = None;
         }
     }));
 }
@@ -3347,6 +3357,9 @@ extern "C" fn on_toggle_action(user: usize, _id: ActionId) {
         if !next {
             m.set_cursor(false);
             m.release_active_key();
+            let mut dbg = m.debug.lock().unwrap_or_else(|e| e.into_inner());
+            dbg.active = false;
+            dbg.scrollbar = None;
         }
         let state = if next { "ON" } else { "OFF" };
         m.host.toast(&format!("Menu Mouse: {state}"), 1600);
@@ -3552,14 +3565,16 @@ mod tests {
     #[test]
     fn anim_boost_survives_on_foot_play_on_flicker_while_menu_attached() {
         // On-foot Pause -> Settings handoff briefly flickers play_on=true while Pause is still attached.
-        assert_eq!(compute_anim_boost(false, true, true, false, false, false), (true, false));
-        assert_eq!(compute_anim_boost(true, false, true, false, false, false), (true, false));
+        assert_eq!(compute_anim_boost(false, true, true, false, false), (true, false));
+        assert_eq!(compute_anim_boost(true, false, true, false, false), (true, false));
         // Actual gameplay (no menu page attached, play_on=true) turns boost off and clears grace.
-        assert_eq!(compute_anim_boost(false, false, true, true, false, false), (false, true));
+        assert_eq!(compute_anim_boost(false, false, true, true, false), (false, true));
         // Handoff grace with play_on=false stays boosted.
-        assert_eq!(compute_anim_boost(false, false, false, true, false, false), (true, false));
+        assert_eq!(compute_anim_boost(false, false, false, true, false), (true, false));
+        // Cutscenes / loading screens (no cursor menu, no menu page, no grace) stay unboosted.
+        assert_eq!(compute_anim_boost(false, false, false, false, false), (false, false));
         // Map screen always disables animation boost and clears grace.
-        assert_eq!(compute_anim_boost(true, true, false, true, true, true), (false, true));
+        assert_eq!(compute_anim_boost(true, true, false, true, true), (false, true));
         assert!(!is_menu_page_id(MAP_PAGE_ID));
     }
 }
