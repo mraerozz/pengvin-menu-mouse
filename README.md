@@ -1,5 +1,7 @@
 # Menu Mouse
 
+> **PengVIn (Linux) Only:** This is a native Linux `.so` mod built specifically for **PengVIn** (`0.3.0` / `0.3.1+`, ABI v1.4+) targeting title build **`1.0.2.1`**. Other ports, Windows runners, and title builds are **not supported or tested**.
+
 Native Linux mod for **PengVIn** (ABI v1.4+) that adds a real point-and-click mouse cursor, smooth scrollbar & wheel scrolling, and snappy instant menu transitions to in-game menus (Pause, Settings, PengVIn, Landing, Shops, and Modal dialogs) by driving the title's `fwui` focus controller directly.
 
 No WASD or D-pad emulation: moving the cursor over a menu row focuses that exact item, clicking sliders/tabs/toggles interacts directly, and dragging the scrollbar scrolls smoothly through virtualized lists.
