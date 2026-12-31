@@ -26,14 +26,13 @@ use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
 use coords::{Rect, resolve_stage, stage_rect_to_window, window_to_stage};
 use fwui::{
-    DT_GAME_RVA, DT_PAUSE_RVA, FN_DATASOURCE_SHIFT_WINDOW_RVA, FN_FADE300_UPDATE_RVA,
+    DT_GAME_RVA, DT_PAUSE_RVA, FN_FADE300_UPDATE_RVA,
     FN_FWUI_ANIM_UPDATE_RVA, FN_FWUI_MGR_UPDATE_RVA, FN_FWUI_UPDATE_RVA, FN_PAGE_ON_ATTACH_RVA,
     FN_PAGE_ON_DETACH_RVA, FN_RECYCLER_APPLY_SHIFT_RVA, FN_SCALEFORM_ADVANCE_RVA,
     FN_SCREEN_FADE_CORE_RVA, FN_SELECT_TAB_RVA, FN_STREAM_GROUP_DTOR_RVA,
     FN_STREAM_GROUP_RELEASE_RVA, FN_TRACK_GET_DURATION_RVA, FN_UI_FADE_START_RVA,
     FN_UIAPP_UPDATE_STREAMING_RVA, FN_UIFLOW_FADE_DUR_MS_RVA, FN_UIFLOW_UPDATE_TRANS_RVA,
-    HitCandidate, LANDING_PAGE_ID, MAP_PAGE_ID, MAX_RECYCLER_SHIFT_STEP,
-    MAX_SCROLL_STEP_PER_FRAME, PAUSE_PAGE_ID, PROLOGUE_DATASOURCE_SHIFT_WINDOW,
+    HitCandidate, LANDING_PAGE_ID, MAP_PAGE_ID, MAX_RECYCLER_SHIFT_STEP, PAUSE_PAGE_ID,
     PROLOGUE_FADE300_UPDATE, PROLOGUE_FWUI_ANIM_UPDATE, PROLOGUE_FWUI_MGR_UPDATE,
     PROLOGUE_FWUI_UPDATE, PROLOGUE_PAGE_ON_ATTACH, PROLOGUE_PAGE_ON_DETACH,
     PROLOGUE_RECYCLER_APPLY_SHIFT, PROLOGUE_SCALEFORM_ADVANCE, PROLOGUE_SCREEN_FADE_CORE,
@@ -69,7 +68,8 @@ const SCROLL_PX_PER_STEP: f32 = 95.0;
 const SCROLL_HOVER_LOCK_MS: u64 = 380;
 const SCROLL_HOVER_UNLOCK_PX: f32 = 14.0;
 const SCROLL_STEP_MIN_INTERVAL: Duration = Duration::from_millis(8);
-const RECYCLER_SHIFT_SAFETY_TIMEOUT: Duration = Duration::from_millis(800);
+// Allow both async hops several frames before retrying an unacknowledged no-op.
+const RECYCLER_SHIFT_RETRY: Duration = Duration::from_millis(150);
 const RECYCLER_OWNERSHIP_TAIL: Duration = Duration::from_millis(400);
 
 thread_local! {
@@ -111,6 +111,14 @@ fn compute_instant_anim_override_dt(anim_speed_mult: f32) -> f32 {
         1.0
     };
     (INSTANT_ANIM_DT / abs_mult).clamp(0.02, INSTANT_ANIM_DT)
+}
+
+fn handle_wheel(enabled: bool, pending: &AtomicI32, wheel: i32) -> bool {
+    if !enabled || wheel == 0 {
+        return false;
+    }
+    pending.fetch_add(wheel_to_notches(wheel), Ordering::AcqRel);
+    true
 }
 
 fn wheel_to_notches(wheel: i32) -> i32 {
@@ -266,11 +274,17 @@ struct ScrollbarDragState {
     last_step: Instant,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingRecyclerShift {
     recycler: usize,
     orig_first: u32,
     expires_at: Instant,
+}
+
+impl PendingRecyclerShift {
+    fn blocks(self, recycler: usize, first: u32, now: Instant) -> bool {
+        self.recycler == recycler && self.orig_first == first && now < self.expires_at
+    }
 }
 
 struct AtomicFlagGuard<'a>(&'a AtomicBool);
@@ -291,6 +305,43 @@ struct ScrollbarOverlay {
     geom: ScrollbarGeom,
     hovered: bool,
     dragging: bool,
+}
+
+#[derive(Default)]
+struct ScrollInteraction {
+    smooth: Mutex<Option<SmoothScrollState>>,
+    drag: Mutex<Option<ScrollbarDragState>>,
+    hover_lock: Mutex<Option<ScrollHoverLock>>,
+}
+
+impl ScrollInteraction {
+    fn reset(&self) {
+        *self.smooth.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.hover_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn press(&self, geom: ScrollbarGeom, info: ScrollInfo, px: f32, py: f32, now: Instant) {
+        let state = info.state;
+        let last_step = now - SCROLL_STEP_MIN_INTERVAL;
+        let (smooth, drag) = if geom.thumb.contains(px, py) {
+            (None, Some(ScrollbarDragState {
+                state,
+                grab_offset_y: py - geom.thumb.y,
+                last_step,
+            }))
+        } else {
+            let target_y = scrollbar_drag_to_scroll_y(geom, py, geom.thumb.h * 0.5, info.max_scroll);
+            (Some(SmoothScrollState {
+                state,
+                target_y,
+                current_y: info.scroll_y,
+                last_step,
+            }), None)
+        };
+        *self.smooth.lock().unwrap_or_else(|e| e.into_inner()) = smooth;
+        *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = drag;
+    }
 }
 
 fn should_suppress_hover_focus(
@@ -361,6 +412,13 @@ impl PulseState {
     fn enqueue_key_timed(&mut self, vk: u8, hold: Duration, gap: Duration) {
         if self.key_queue.len() < MAX_QUEUED_KEYS {
             self.key_queue.push_back(QueuedKey { vk, hold, gap });
+        }
+    }
+
+    fn enqueue_wheel(&mut self, notches: i32, hold: Duration, gap: Duration) {
+        let vk = if notches > 0 { VK_UP } else { VK_DOWN };
+        for _ in 0..notches.unsigned_abs().clamp(1, 4) {
+            self.enqueue_key_timed(vk, hold, gap);
         }
     }
 
@@ -535,12 +593,8 @@ struct MenuMouseMod {
     last_hit_test: Mutex<Option<Instant>>,
     last_hovered: Mutex<Option<HitCandidate>>,
     drag: Mutex<Option<DragState>>,
-    smooth_scroll: Mutex<Option<SmoothScrollState>>,
-    scrollbar_drag: Mutex<Option<ScrollbarDragState>>,
-    scroll_hover_lock: Mutex<Option<ScrollHoverLock>>,
+    scroll: ScrollInteraction,
     pending_recycler_shift: Mutex<Option<PendingRecyclerShift>>,
-    recycler_shifts_in_flight: AtomicI32,
-    last_ds_shift_at: Mutex<Option<Instant>>,
     scroll_owner: Mutex<Option<(usize, Instant)>>,
     recycler_syncs_logged: AtomicU32,
     apply_shifts_logged: AtomicU32,
@@ -607,10 +661,7 @@ impl MenuMouseMod {
         }
     }
 
-    /// Strictly serialized feedback controller for virtualized `fwuiDataList` recyclers.
-    /// Runs ONLY while mouse wheel / scrollbar drag owns scrolling, and NEVER posts a second
-    /// `ShiftWindowEvent` until `ApplyWindowShift` (0x22e4500) has finished on the UI thread,
-    /// preventing the two-hop async overlap that causes skipped (hidden) and duplicate entries.
+    /// Serialize shifts for the mouse-owned recycler until apply, visible progress or timeout.
     fn sync_virtual_recycler(
         &self,
         mem: pengvin_mod::hooks::Memory,
@@ -640,26 +691,10 @@ impl MenuMouseMod {
                 .pending_recycler_shift
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = *pend {
-                if p.recycler == r.recycler && r.actual_first == p.orig_first && now < p.expires_at
-                {
-                    // Wait for `hk_recycler_apply_shift_after` (0x22e4500) or `child0` update.
-                    return;
-                }
-                *pend = None;
-                self.recycler_shifts_in_flight.store(0, Ordering::Release);
+            if pend.is_some_and(|p| p.blocks(r.recycler, r.actual_first, now)) {
+                return;
             }
-            if self.recycler_shifts_in_flight.load(Ordering::Acquire) > 0 {
-                let stale = self
-                    .last_ds_shift_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_none_or(|t| now.duration_since(t) >= RECYCLER_SHIFT_SAFETY_TIMEOUT);
-                if !stale {
-                    return;
-                }
-                self.recycler_shifts_in_flight.store(0, Ordering::Release);
-            }
+            *pend = None;
             // Re-read fresh `[state+0x18]` in case `set_scroll_y` just updated `PosToIndex(y)`.
             let top_idx = read_u32(mem, info.state + 0x18)
                 .unwrap_or(r.top_idx)
@@ -694,11 +729,12 @@ impl MenuMouseMod {
                 return;
             }
             // Arm pending state BEFORE posting the shift so no concurrent caller can double-post.
-            *pend = Some(PendingRecyclerShift {
+            let request = PendingRecyclerShift {
                 recycler: r.recycler,
                 orig_first: r.actual_first,
-                expires_at: now + RECYCLER_SHIFT_SAFETY_TIMEOUT,
-            });
+                expires_at: now + RECYCLER_SHIFT_RETRY,
+            };
+            *pend = Some(request);
             drop(pend);
 
             let next_first = (r.actual_first as i32 + delta) as u32;
@@ -730,10 +766,8 @@ impl MenuMouseMod {
                     );
                 }
             } else {
-                *self
-                    .pending_recycler_shift
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                let mut pending = self.pending_recycler_shift.lock().unwrap_or_else(|e| e.into_inner());
+                pending.take_if(|p| *p == request);
             }
         }
     }
@@ -756,14 +790,12 @@ impl MenuMouseMod {
         if let Some(vk) = rel_accept {
             self.host.input_ext().inject_key(vk, false);
         }
-        *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.scrollbar_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.scroll.reset();
         *self
             .pending_recycler_shift
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self.scroll_owner.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.recycler_shifts_in_flight.store(0, Ordering::Release);
         let id = fwui::read_u64(self.host.memory(), page + 0x80).unwrap_or(0);
         if id == SETTINGS_PAGE_ID
             && let Some(t0) = self
@@ -879,14 +911,12 @@ impl MenuMouseMod {
         if hovered.is_some_and(|h| h.page == page) {
             *hovered = None;
         }
-        *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.scrollbar_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.scroll.reset();
         *self
             .pending_recycler_shift
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self.scroll_owner.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.recycler_shifts_in_flight.store(0, Ordering::Release);
     }
 
     fn record_anim_telemetry(&self, now: Instant) {
@@ -996,9 +1026,7 @@ impl MenuMouseMod {
             self.release_active_key();
             *self.last_hovered.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.scrollbar_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.scroll_hover_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.scroll.reset();
             *self
                 .pending_recycler_shift
                 .lock()
@@ -1062,9 +1090,7 @@ impl MenuMouseMod {
             self.set_cursor(false);
             *self.last_hovered.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.scrollbar_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.scroll_hover_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.scroll.reset();
             *self
                 .pending_recycler_shift
                 .lock()
@@ -1146,28 +1172,28 @@ impl MenuMouseMod {
         let wheel_notches = self.pending_wheel.swap(0, Ordering::AcqRel);
         if wheel_notches != 0 && self.wheel_scroll.load(Ordering::Acquire) {
             if let Some(info) = scroll_info {
-                *self.scrollbar_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.scroll.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *self.scroll_owner.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((info.state, now + RECYCLER_OWNERSHIP_TAIL));
                 let step = self.scroll_step.load(Ordering::Acquire).clamp(1, 8) as f32;
                 let delta_y = (-wheel_notches as f32) * step * SCROLL_PX_PER_STEP;
                 let new_target = {
-                    let mut ss = self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner());
-                    let base_target = match *ss {
-                        Some(prev) if prev.state == info.state => prev.target_y,
-                        _ => info.scroll_y,
+                    let mut ss = self.scroll.smooth.lock().unwrap_or_else(|e| e.into_inner());
+                    let (base_target, last_step) = match *ss {
+                        Some(prev) if prev.state == info.state => (prev.target_y, prev.last_step),
+                        _ => (info.scroll_y, now - SCROLL_STEP_MIN_INTERVAL),
                     };
                     let target_y = (base_target + delta_y).clamp(0.0, info.max_scroll);
                     *ss = Some(SmoothScrollState {
                         state: info.state,
                         target_y,
                         current_y: info.scroll_y,
-                        last_step: now - SCROLL_STEP_MIN_INTERVAL,
+                        last_step,
                     });
                     target_y
                 };
                 if let Some(ptr) = ptr_opt {
-                    *self.scroll_hover_lock.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *self.scroll.hover_lock.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(ScrollHoverLock {
                             until: now + Duration::from_millis(SCROLL_HOVER_LOCK_MS),
                             anchor_ptr: ptr,
@@ -1194,12 +1220,10 @@ impl MenuMouseMod {
                     );
                 }
             } else {
-                // Non-scrollable short list (e.g., Pause main list): step 1 item cleanly.
-                let vk = if wheel_notches > 0 { VK_UP } else { VK_DOWN };
                 self.pulse
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .enqueue_key_timed(vk, norm_hold, norm_gap);
+                    .enqueue_wheel(wheel_notches, norm_hold, norm_gap);
             }
         }
 
@@ -1209,7 +1233,7 @@ impl MenuMouseMod {
         let mut smooth_target_y: Option<f32> = None;
         if let Some(info) = scroll_info.as_mut() {
             let step_req = {
-                let mut ss = self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ss = self.scroll.smooth.lock().unwrap_or_else(|e| e.into_inner());
                 match ss.as_mut() {
                     Some(s) if s.state == info.state => {
                         smooth_target_y = Some(s.target_y);
@@ -1264,7 +1288,7 @@ impl MenuMouseMod {
             }
             self.sync_virtual_recycler(mem, *info, smooth_target_y, now);
         } else {
-            *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.scroll.smooth.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
 
         let Some((px, py)) = ptr_opt else {
@@ -1315,31 +1339,10 @@ impl MenuMouseMod {
             && hovering_scrollbar
             && let (Some(info), Some(geom)) = (scroll_info.as_mut(), sb_geom)
         {
-            *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.scroll.press(geom, *info, px, py, now);
             *self.scroll_owner.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((info.state, now + RECYCLER_OWNERSHIP_TAIL));
-            let grab_offset_y = if geom.thumb.contains(px, py) {
-                py - geom.thumb.y
-            } else {
-                let off = geom.thumb.h * 0.5;
-                let target_y = scrollbar_drag_to_scroll_y(geom, py, off, info.max_scroll);
-                // Glide smoothly with capped step so virtualized lists never blank on track clicks.
-                *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(SmoothScrollState {
-                        state: info.state,
-                        target_y,
-                        current_y: info.scroll_y,
-                        last_step: now - SCROLL_STEP_MIN_INTERVAL,
-                    });
-                off
-            };
-            *self.scrollbar_drag.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(ScrollbarDragState {
-                    state: info.state,
-                    grab_offset_y,
-                    last_step: now - SCROLL_STEP_MIN_INTERVAL,
-                });
-            *self.scroll_hover_lock.lock().unwrap_or_else(|e| e.into_inner()) =
+            *self.scroll.hover_lock.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(ScrollHoverLock {
                     until: now + Duration::from_millis(SCROLL_HOVER_LOCK_MS),
                     anchor_ptr: (px, py),
@@ -1350,13 +1353,14 @@ impl MenuMouseMod {
         let mut dragging_scrollbar = false;
         if self.left_held.load(Ordering::Acquire) {
             let drag_due = {
-                let mut guard = self.scrollbar_drag.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.scroll.drag.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.as_mut() {
                     Some(bd) if scroll_info.is_some_and(|i| i.state == bd.state) => {
                         dragging_scrollbar = true;
-                        if now.duration_since(bd.last_step) >= SCROLL_STEP_MIN_INTERVAL {
+                        let elapsed = now.duration_since(bd.last_step);
+                        if elapsed >= SCROLL_STEP_MIN_INTERVAL {
                             bd.last_step = now;
-                            Some(bd.grab_offset_y)
+                            Some((bd.grab_offset_y, elapsed.as_secs_f32()))
                         } else {
                             None
                         }
@@ -1364,16 +1368,16 @@ impl MenuMouseMod {
                     _ => None,
                 }
             };
-            if let (Some(grab_offset_y), Some(info), Some(geom)) =
+            if let (Some((grab_offset_y, dt)), Some(info), Some(geom)) =
                 (drag_due, scroll_info.as_mut(), sb_geom)
             {
-                *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.scroll.smooth.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *self.scroll_owner.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((info.state, now + RECYCLER_OWNERSHIP_TAIL));
                 let target_y =
                     scrollbar_drag_to_scroll_y(geom, py, grab_offset_y, info.max_scroll);
                 let (raw_stepped, _) =
-                    step_capped_scroll(info.scroll_y, target_y, MAX_SCROLL_STEP_PER_FRAME);
+                    step_capped_scroll(info.scroll_y, target_y, dt);
                 let stepped_y = if let Some(r) = info.recycler {
                     clamp_scroll_to_recycler_pool(
                         info.scroll_y,
@@ -1401,7 +1405,7 @@ impl MenuMouseMod {
                         u,
                     );
                 }
-                *self.scroll_hover_lock.lock().unwrap_or_else(|e| e.into_inner()) =
+                *self.scroll.hover_lock.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(ScrollHoverLock {
                         until: now + Duration::from_millis(SCROLL_HOVER_LOCK_MS),
                         anchor_ptr: (px, py),
@@ -1409,14 +1413,14 @@ impl MenuMouseMod {
             }
         }
         if left_up || !self.left_held.load(Ordering::Acquire) {
-            let was_dragging = self
-                .scrollbar_drag
+            let was_dragging = self.scroll
+                .drag
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .is_some();
             if was_dragging {
-                *self.scroll_hover_lock.lock().unwrap_or_else(|e| e.into_inner()) =
+                *self.scroll.hover_lock.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(ScrollHoverLock {
                         until: now + Duration::from_millis(280),
                         anchor_ptr: (px, py),
@@ -1519,7 +1523,7 @@ impl MenuMouseMod {
         };
 
         let suppress_hover = {
-            let mut lock = self.scroll_hover_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lock = self.scroll.hover_lock.lock().unwrap_or_else(|e| e.into_inner());
             should_suppress_hover_focus(
                 now,
                 (px, py),
@@ -1809,8 +1813,8 @@ impl MenuMouseMod {
                                 }
                             }
                             if direct_ok {
-                                *self.smooth_scroll.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                *self.scrollbar_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                *self.scroll.smooth.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                *self.scroll.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 *self
                                     .pending_recycler_shift
                                     .lock()
@@ -1976,12 +1980,8 @@ impl NativeMod for MenuMouseMod {
             last_hit_test: Mutex::new(None),
             last_hovered: Mutex::new(None),
             drag: Mutex::new(None),
-            smooth_scroll: Mutex::new(None),
-            scrollbar_drag: Mutex::new(None),
-            scroll_hover_lock: Mutex::new(None),
+            scroll: ScrollInteraction::default(),
             pending_recycler_shift: Mutex::new(None),
-            recycler_shifts_in_flight: AtomicI32::new(0),
-            last_ds_shift_at: Mutex::new(None),
             scroll_owner: Mutex::new(None),
             recycler_syncs_logged: AtomicU32::new(0),
             apply_shifts_logged: AtomicU32::new(0),
@@ -2361,21 +2361,6 @@ impl NativeMod for MenuMouseMod {
                 );
             }
             if hooks.stage_entry(
-                self.base + FN_DATASOURCE_SHIFT_WINDOW_RVA,
-                PROLOGUE_DATASOURCE_SHIFT_WINDOW,
-                Some(hk_ds_shift_window_before),
-                None,
-                user,
-                None,
-            ) {
-                staged += 1;
-            } else {
-                host.log(
-                    LogLevel::Warn,
-                    "optional DataSource::ShiftWindow sync hook skipped (prologue mismatch or collision)",
-                );
-            }
-            if hooks.stage_entry(
                 self.base + FN_RECYCLER_APPLY_SHIFT_RVA,
                 PROLOGUE_RECYCLER_APPLY_SHIFT,
                 Some(hk_recycler_apply_shift_before),
@@ -2427,7 +2412,9 @@ impl NativeMod for MenuMouseMod {
             return false;
         }
 
-        if left_down || left_up || (right_down && self.right_click_back.load(Ordering::Acquire)) {
+        let back = right_down && self.right_click_back.load(Ordering::Acquire);
+        let button_edge = left_down || left_up || back;
+        if button_edge {
             let mut p = self.pulse.lock().unwrap_or_else(|e| e.into_inner());
             if left_down {
                 p.left_down_edge = true;
@@ -2435,24 +2422,14 @@ impl NativeMod for MenuMouseMod {
             if left_up {
                 p.left_up_edge = true;
             }
-            if right_down && self.right_click_back.load(Ordering::Acquire) {
+            if back {
                 p.right_down_edge = true;
             }
-            return true;
-        }
-        if buttons & 3 != 0 {
-            return true;
         }
         if wheel != 0 {
-            if self.wheel_scroll.load(Ordering::Acquire) {
-                let notches = wheel_to_notches(wheel);
-                if notches != 0 {
-                    self.pending_wheel.fetch_add(notches, Ordering::AcqRel);
-                }
-            }
-            return true;
+            return handle_wheel(self.wheel_scroll.load(Ordering::Acquire), &self.pending_wheel, wheel);
         }
-        false
+        button_edge || buttons & 3 != 0
     }
 
     fn overlay(&self, surface: &Overlay) {
@@ -3129,28 +3106,6 @@ unsafe extern "C" fn hk_stream_group_dtor_before(user: usize, regs: *mut Regs) {
     }));
 }
 
-unsafe extern "C" fn hk_ds_shift_window_before(user: usize, regs: *mut Regs) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if user == 0 || regs.is_null() {
-            return;
-        }
-        let m = unsafe { &*(user as *const MenuMouseMod) };
-        let ds = unsafe { (*regs).rcx as usize };
-        let delta = unsafe { (*regs).rdx as i32 };
-        if ds < 0x10000 || delta == 0 {
-            return;
-        }
-        let mem = m.host.memory();
-        let ws = read_u32(mem, ds + 0x110).unwrap_or(0);
-        let we = read_u32(mem, ds + 0x114).unwrap_or(0);
-        if (ws | we) == 0 {
-            return;
-        }
-        m.recycler_shifts_in_flight.fetch_add(1, Ordering::AcqRel);
-        *m.last_ds_shift_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-    }));
-}
-
 unsafe extern "C" fn hk_recycler_apply_shift_before(_user: usize, regs: *mut Regs) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let recycler = if regs.is_null() {
@@ -3169,11 +3124,6 @@ unsafe extern "C" fn hk_recycler_apply_shift_after(user: usize, _regs: *mut Regs
             return;
         }
         let m = unsafe { &*(user as *const MenuMouseMod) };
-        let _ = m
-            .recycler_shifts_in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                Some((v - 1).max(0))
-            });
         if recycler >= 0x10000 {
             let mut pend = m
                 .pending_recycler_shift
@@ -3372,6 +3322,77 @@ declare_mod!(MenuMouseMod);
 mod tests {
     use super::*;
     use fwui::FcKind;
+
+    #[test]
+    fn track_press_glides_until_thumb_is_grabbed() {
+        let scroll = ScrollInteraction::default();
+        let now = Instant::now();
+        let vp = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 };
+        let info = ScrollInfo {
+            scroll_node: 1, state: 2, viewport_rect: vp, scroll_y: 0.0,
+            max_scroll: 4500.0, view_h: vp.h, content_h: 5000.0,
+            positive_axis: true, recycler: None,
+        };
+        let geom = compute_scrollbar_geom(vp, 0.0, 4500.0, vp.h, 5000.0, 1.0).unwrap();
+        let x = geom.thumb.x + geom.thumb.w * 0.5;
+        scroll.press(geom, info, x, geom.track.y + geom.track.h - 1.0, now);
+        assert!(scroll.drag.lock().unwrap().is_none());
+        assert_eq!(scroll.smooth.lock().unwrap().unwrap().target_y, info.max_scroll);
+
+        scroll.press(geom, info, x, geom.thumb.y + 5.0, now);
+        assert!(scroll.smooth.lock().unwrap().is_none());
+        assert_eq!(scroll.drag.lock().unwrap().unwrap().grab_offset_y, 5.0);
+    }
+
+    #[test]
+    fn page_reset_releases_hover_even_with_stationary_pointer() {
+        let scroll = ScrollInteraction::default();
+        let now = Instant::now();
+        let ptr = (10.0, 12.0);
+        *scroll.hover_lock.lock().unwrap() = Some(ScrollHoverLock {
+            until: now + Duration::from_secs(1), anchor_ptr: ptr,
+        });
+        scroll.reset();
+        let mut lock = scroll.hover_lock.lock().unwrap();
+        assert!(!should_suppress_hover_focus(now, ptr, &mut lock, false, false, false));
+    }
+
+    #[test]
+    fn short_list_wheel_bursts_preserve_direction_and_cap_at_four() {
+        let (hold, gap) = normal_pulse_timing(None);
+        for (notches, vk, count) in [
+            (1, VK_UP, 1),
+            (-3, VK_DOWN, 3),
+            (9, VK_UP, 4),
+            (i32::MIN, VK_DOWN, 4),
+        ] {
+            let mut pulses = PulseState::default();
+            pulses.enqueue_wheel(notches, hold, gap);
+            assert_eq!(pulses.key_queue.len(), count);
+            assert!(pulses.key_queue.iter().all(|q| q.vk == vk));
+        }
+    }
+
+    #[test]
+    fn disabled_wheel_passes_through_without_queueing() {
+        let pending = AtomicI32::new(0);
+        assert!(!handle_wheel(false, &pending, 240));
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        assert!(handle_wheel(true, &pending, -240));
+        assert_eq!(pending.load(Ordering::Acquire), -2);
+    }
+
+    #[test]
+    fn pending_shift_only_blocks_its_own_unchanged_recycler_briefly() {
+        let now = Instant::now();
+        let pending = PendingRecyclerShift {
+            recycler: 0x10000, orig_first: 4, expires_at: now + RECYCLER_SHIFT_RETRY,
+        };
+        assert!(pending.blocks(0x10000, 4, now));
+        assert!(!pending.blocks(0x20000, 4, now));
+        assert!(!pending.blocks(0x10000, 5, now));
+        assert!(!pending.blocks(0x10000, 4, now + Duration::from_millis(150)));
+    }
 
     #[test]
     fn pulse_queue_presses_releases_and_waits_gap() {

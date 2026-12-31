@@ -59,12 +59,9 @@ pub const PROLOGUE_STREAM_GROUP_RELEASE: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xec,
 pub const FN_STREAM_GROUP_DTOR_RVA: usize = 0x402_c7b0;
 pub const PROLOGUE_STREAM_GROUP_DTOR: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
 
-// Verified virtualized DataList async shift pipeline hooks (build 1.0.2.1):
+// Verified virtualized DataList async shift pipeline (build 1.0.2.1):
 // `DataSource::ShiftWindow` (0x2301ba0) mutates the VM window and posts `DataListWindowShifted`,
 // which `ApplyWindowShift` (0x22e4500) applies to the UI `Recycler` and writes `[recycler+0x1e8]`.
-pub const FN_DATASOURCE_SHIFT_WINDOW_RVA: usize = 0x230_1ba0;
-pub const PROLOGUE_DATASOURCE_SHIFT_WINDOW: &[u8] =
-    &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x40];
 pub const FN_RECYCLER_APPLY_SHIFT_RVA: usize = 0x22e_4500;
 pub const PROLOGUE_RECYCLER_APPLY_SHIFT: &[u8] =
     &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
@@ -1215,8 +1212,10 @@ pub fn step_fwui_anim_update(
         .is_ok()
 }
 
-/// Maximum stage-pixel displacement per frame so smooth scrolling glides cleanly across long lists.
-pub const MAX_SCROLL_STEP_PER_FRAME: f32 = 420.0;
+/// Preserve the original 420 stage pixels at 60 Hz and bound catch-up after a stall.
+fn scroll_step_limit(dt_sec: f32) -> f32 {
+    420.0 * 60.0 * dt_sec.clamp(0.001, 0.05)
+}
 
 /// Live state of a virtualized `fwuiDataList` recycler attached to a `ScrollContainer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1399,13 +1398,13 @@ impl ScrollInfo {
     }
 }
 
-/// Moves `current` toward `target` by at most `max_step` stage pixels per frame.
-pub fn step_capped_scroll(current: f32, target: f32, max_step: f32) -> (f32, bool) {
+/// Moves `current` toward `target` at the capped drag speed.
+pub fn step_capped_scroll(current: f32, target: f32, dt_sec: f32) -> (f32, bool) {
     let diff = target - current;
     if diff.abs() <= 1.0 || !diff.is_finite() {
         return (target, true);
     }
-    let lim = max_step.max(32.0);
+    let lim = scroll_step_limit(dt_sec);
     if diff.abs() <= lim {
         (target, true)
     } else {
@@ -1486,16 +1485,16 @@ pub fn scrollbar_drag_to_scroll_y(
     frac * max_scroll
 }
 
-/// Exponentially eases `current` toward `target` for butter-smooth wheel scrolling, capped to
-/// `MAX_SCROLL_STEP_PER_FRAME` so virtualized recyclers always stay inside their pooled buffer.
+/// Ease toward the target with the same speed limit as thumb dragging.
 pub fn step_smooth_scroll(current: f32, target: f32, dt_sec: f32) -> (f32, bool) {
     let diff = target - current;
     if diff.abs() <= 1.0 || !diff.is_finite() {
         return (target, true);
     }
-    let dt = dt_sec.clamp(0.002, 0.05);
+    let dt = dt_sec.clamp(0.001, 0.05);
     let alpha = 1.0 - (-22.0 * dt).exp();
-    let step = (diff * alpha).clamp(-MAX_SCROLL_STEP_PER_FRAME, MAX_SCROLL_STEP_PER_FRAME);
+    let limit = scroll_step_limit(dt);
+    let step = (diff * alpha).clamp(-limit, limit);
     let next = current + step;
     if (target - next).abs() <= 1.0 {
         (target, true)
@@ -1873,13 +1872,29 @@ mod tests {
     }
 
     #[test]
+    fn smooth_and_drag_speed_limits_scale_with_elapsed_time() {
+        for (dt, expected) in [
+            (0.008, 201.6),
+            (1.0 / 60.0, 420.0),
+            (1.0 / 30.0, 840.0),
+            (0.0, 25.2),
+            (1.0, 1260.0),
+        ] {
+            for step in [step_smooth_scroll, step_capped_scroll] {
+                let (next, done) = step(0.0, 50_000.0, dt);
+                assert!(!done && (next - expected).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
     fn smooth_and_capped_scroll_never_outrun_recycler_pool() {
         let mut cur = 0.0;
         let target = 2800.0;
         for _ in 0..80 {
             let (next, done) = step_smooth_scroll(cur, target, 0.016);
             assert!(next >= cur && next <= target);
-            assert!(next - cur <= MAX_SCROLL_STEP_PER_FRAME + 0.01);
+            assert!(next - cur <= scroll_step_limit(0.016) + 0.01);
             cur = next;
             if done {
                 break;
@@ -1888,11 +1903,11 @@ mod tests {
         assert!((cur - target).abs() <= 1.0);
 
         // Scrollbar drag stepping stays strictly bounded per frame in both directions.
-        let (down, done) = step_capped_scroll(0.0, 5000.0, MAX_SCROLL_STEP_PER_FRAME);
-        assert!(!done && (down - MAX_SCROLL_STEP_PER_FRAME).abs() < 0.01);
-        let (up, done) = step_capped_scroll(5000.0, 0.0, MAX_SCROLL_STEP_PER_FRAME);
-        assert!(!done && (5000.0 - up - MAX_SCROLL_STEP_PER_FRAME).abs() < 0.01);
-        let (snap, done) = step_capped_scroll(100.0, 300.0, MAX_SCROLL_STEP_PER_FRAME);
+        let (down, done) = step_capped_scroll(0.0, 5000.0, 1.0 / 60.0);
+        assert!(!done && (down - 420.0).abs() < 0.01);
+        let (up, done) = step_capped_scroll(5000.0, 0.0, 1.0 / 60.0);
+        assert!(!done && (5000.0 - up - 420.0).abs() < 0.01);
+        let (snap, done) = step_capped_scroll(100.0, 300.0, 1.0 / 60.0);
         assert!(done && (snap - 300.0).abs() < 0.01);
     }
 
