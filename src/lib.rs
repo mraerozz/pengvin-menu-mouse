@@ -681,6 +681,12 @@ struct MenuMouseMod {
     debug: Mutex<DebugSnapshot>,
 }
 
+fn set_cursor_with(cursor_shown: &AtomicBool, show: bool, apply: impl FnOnce(bool)) {
+    if cursor_shown.swap(show, Ordering::AcqRel) != show {
+        apply(show);
+    }
+}
+
 impl MenuMouseMod {
     fn query_focus(&self) {
         self.host.events().emit(
@@ -692,8 +698,9 @@ impl MenuMouseMod {
 
     fn change_focus(&self, captured: bool) {
         self.focus.update(captured, &self.scroll, &self.pending_wheel, || {
-            // Forget our visibility request without touching the shared cursor.
-            self.cursor_shown.store(false, Ordering::Release);
+            // Release our per-mod cursor_visible_owners slot; PengVIn tracks
+            // cursor visibility per mod so this never hides VIUI's cursor.
+            self.set_cursor(false);
             self.menu_active.store(false, Ordering::Release);
             self.anim_boost_active.store(false, Ordering::Release);
             self.left_held.store(false, Ordering::Release);
@@ -709,15 +716,13 @@ impl MenuMouseMod {
     }
 
     fn hide_if_owned(&self) {
-        if let Some(_guard) = self.focus.enter() {
-            self.set_cursor(false);
-        }
+        self.set_cursor(false);
     }
 
     fn set_cursor(&self, show: bool) {
-        if self.cursor_shown.swap(show, Ordering::AcqRel) != show {
-            self.host.input().set_cursor_visible(show);
-        }
+        set_cursor_with(&self.cursor_shown, show, |visible| {
+            self.host.input().set_cursor_visible(visible);
+        });
     }
 
     fn arm_transition_trace(&self, now: Instant) {
@@ -3785,5 +3790,25 @@ mod tests {
         // Map screen always disables animation boost and clears grace.
         assert_eq!(compute_anim_boost(true, true, false, true, true), (false, true));
         assert!(!is_menu_page_id(MAP_PAGE_ID));
+    }
+
+    #[test]
+    fn focus_handoff_releases_per_mod_cursor_visibility_once() {
+        let gate = Focus::default();
+        let scroll = ScrollInteraction::default();
+        let wheel = AtomicI32::new(2);
+        let cursor_shown = AtomicBool::new(true);
+        let mut calls = Vec::new();
+
+        // Yielding to VIUI must call set_cursor_visible(false) exactly once.
+        gate.update(true, &scroll, &wheel, || {
+            set_cursor_with(&cursor_shown, false, |v| calls.push(v));
+        });
+        assert!(!cursor_shown.load(Ordering::Acquire));
+        assert_eq!(calls, vec![false]);
+
+        // Repeated release when already hidden does not re-emit to the host.
+        set_cursor_with(&cursor_shown, false, |v| calls.push(v));
+        assert_eq!(calls, vec![false]);
     }
 }
