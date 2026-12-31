@@ -9,11 +9,12 @@
 
 mod coords;
 mod fwui;
+mod viui;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,8 @@ use pengvin_mod::config::ConfigId;
 use pengvin_mod::hooks::Regs;
 use pengvin_mod::input::{VK_BACK, VK_DOWN, VK_E, VK_F8, VK_LEFT, VK_Q, VK_RETURN, VK_RIGHT, VK_UP};
 use pengvin_mod::overlay::Overlay;
-use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
+use pengvin_mod::{Host, LogLevel, NativeMod, Utf8, declare_mod};
+use pengvin_mod::events::EVENT_EXCLUDE_SELF;
 
 use coords::{Rect, resolve_stage, stage_rect_to_window, window_to_stage};
 use fwui::{
@@ -315,7 +317,7 @@ struct ScrollInteraction {
 }
 
 impl ScrollInteraction {
-    fn reset(&self) {
+    fn clear(&self) {
         *self.smooth.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.hover_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -457,6 +459,12 @@ impl PulseState {
         None
     }
 
+    fn cancel_all(&mut self) -> Option<u8> {
+        self.clear_pending();
+        self.cooldown_until = None;
+        self.active_key.take().map(|key| key.vk)
+    }
+
     fn clear_pending(&mut self) {
         self.left_down_edge = false;
         self.left_up_edge = false;
@@ -543,7 +551,71 @@ impl TransitionTrace {
     }
 }
 
+#[derive(Default)]
+struct Focus {
+    viui_has_focus: AtomicBool,
+    // Drain in-flight input and drawing before handing off ownership.
+    gate: RwLock<()>,
+}
+
+impl Focus {
+    fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        if self.viui_has_focus.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.gate.read().unwrap_or_else(|e| e.into_inner());
+        (!self.viui_has_focus.load(Ordering::Acquire)).then_some(guard)
+    }
+
+    fn update(
+        &self,
+        captured: bool,
+        scroll: &ScrollInteraction,
+        wheel: &AtomicI32,
+        reset: impl FnOnce(),
+    ) {
+        let _guard = self.gate.write().unwrap_or_else(|e| e.into_inner());
+        if !self.viui_has_focus.swap(captured, Ordering::AcqRel) && captured {
+            scroll.clear();
+            wheel.store(0, Ordering::Release);
+            reset();
+        }
+    }
+}
+
+// The SDK moves the result of init before register. Keep callback data stable
+// even when the initial query produces a synchronous reply.
+struct MenuMouse {
+    state: Arc<MenuMouseMod>,
+    subscriptions: Mutex<[Option<u64>; 2]>,
+}
+
+impl std::ops::Deref for MenuMouse {
+    type Target = MenuMouseMod;
+
+    fn deref(&self) -> &MenuMouseMod {
+        &self.state
+    }
+}
+
+impl MenuMouse {
+    fn unsubscribe(&self) {
+        let handles = std::mem::take(&mut *self.subscriptions.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles.into_iter().flatten() {
+            self.host.events().unsubscribe(handle);
+        }
+    }
+}
+
+impl Drop for MenuMouse {
+    fn drop(&mut self) {
+        // Registration failures skip shutdown.
+        self.unsubscribe();
+    }
+}
+
 struct MenuMouseMod {
+    focus: Focus,
     host: Host,
     base: usize,
     enabled_cfg: AtomicU32,
@@ -610,6 +682,38 @@ struct MenuMouseMod {
 }
 
 impl MenuMouseMod {
+    fn query_focus(&self) {
+        self.host.events().emit(
+            "viui:state_query",
+            r#"{"schema":1,"client_id":"menu-mouse","request_id":"init"}"#,
+            EVENT_EXCLUDE_SELF,
+        );
+    }
+
+    fn change_focus(&self, captured: bool) {
+        self.focus.update(captured, &self.scroll, &self.pending_wheel, || {
+            // Forget our visibility request without touching the shared cursor.
+            self.cursor_shown.store(false, Ordering::Release);
+            self.menu_active.store(false, Ordering::Release);
+            self.anim_boost_active.store(false, Ordering::Release);
+            self.left_held.store(false, Ordering::Release);
+            self.release_active_key();
+            *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.pending_recycler_shift.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.scroll_owner.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.last_ptr.lock().unwrap_or_else(|e| e.into_inner()) = (-1.0, -1.0);
+            *self.last_hit_test.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.last_hovered.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.debug.lock().unwrap_or_else(|e| e.into_inner()) = DebugSnapshot::default();
+        });
+    }
+
+    fn hide_if_owned(&self) {
+        if let Some(_guard) = self.focus.enter() {
+            self.set_cursor(false);
+        }
+    }
+
     fn set_cursor(&self, show: bool) {
         if self.cursor_shown.swap(show, Ordering::AcqRel) != show {
             self.host.input().set_cursor_visible(show);
@@ -650,12 +754,7 @@ impl MenuMouseMod {
     }
 
     fn release_active_key(&self) {
-        let vk = {
-            let mut p = self.pulse.lock().unwrap_or_else(|e| e.into_inner());
-            p.clear_pending();
-            p.cooldown_until = None;
-            p.active_key.take().map(|k| k.vk)
-        };
+        let vk = self.pulse.lock().unwrap_or_else(|e| e.into_inner()).cancel_all();
         if let Some(vk) = vk {
             self.host.input_ext().inject_key(vk, false);
         }
@@ -790,7 +889,7 @@ impl MenuMouseMod {
         if let Some(vk) = rel_accept {
             self.host.input_ext().inject_key(vk, false);
         }
-        self.scroll.reset();
+        self.scroll.clear();
         *self
             .pending_recycler_shift
             .lock()
@@ -911,7 +1010,7 @@ impl MenuMouseMod {
         if hovered.is_some_and(|h| h.page == page) {
             *hovered = None;
         }
-        self.scroll.reset();
+        self.scroll.clear();
         *self
             .pending_recycler_shift
             .lock()
@@ -1004,6 +1103,7 @@ impl MenuMouseMod {
             return;
         }
         let _guard = AtomicFlagGuard(&self.in_fwui_update);
+        let Some(_focus) = self.focus.enter() else { return };
         let now = Instant::now();
 
         // Always advance the key pulse queue, even if menu closed mid-pulse.
@@ -1026,7 +1126,7 @@ impl MenuMouseMod {
             self.release_active_key();
             *self.last_hovered.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.scroll.reset();
+            self.scroll.clear();
             *self
                 .pending_recycler_shift
                 .lock()
@@ -1090,7 +1190,7 @@ impl MenuMouseMod {
             self.set_cursor(false);
             *self.last_hovered.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.scroll.reset();
+            self.scroll.clear();
             *self
                 .pending_recycler_shift
                 .lock()
@@ -1913,7 +2013,27 @@ impl MenuMouseMod {
     }
 }
 
-impl NativeMod for MenuMouseMod {
+unsafe extern "C" fn on_viui_ready(user: usize, _: Utf8, _: Utf8) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the subscription is removed before the state is dropped.
+        if let Some(state) = unsafe { (user as *const MenuMouseMod).as_ref() } {
+            state.query_focus();
+        }
+    }));
+}
+
+unsafe extern "C" fn on_viui_focus(user: usize, _: Utf8, payload: Utf8) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: state outlives the subscription and the host lends the payload.
+        if let Some(state) = unsafe { (user as *const MenuMouseMod).as_ref() }
+            && let Some(captured) = unsafe { viui::captured(payload) }
+        {
+            state.change_focus(captured);
+        }
+    }));
+}
+
+impl NativeMod for MenuMouse {
     const HAS_OVERLAY: bool = true;
     const HAS_MOUSE_LISTENER: bool = true;
 
@@ -1930,7 +2050,8 @@ impl NativeMod for MenuMouseMod {
                 " initialized (F8 toggles on/off)"
             ),
         );
-        Ok(Self {
+        let state = Arc::new(MenuMouseMod {
+            focus: Focus::default(),
             host,
             base,
             enabled_cfg: AtomicU32::new(0),
@@ -1994,11 +2115,20 @@ impl NativeMod for MenuMouseMod {
             pulse: Mutex::new(PulseState::default()),
             anim_window: Mutex::new(None),
             debug: Mutex::new(DebugSnapshot::default()),
-        })
+        });
+        let user = Arc::as_ptr(&state) as usize;
+        let events = host.events();
+        let subscriptions = Mutex::new([
+            events.subscribe("viui:focus_changed", on_viui_focus, user),
+            events.subscribe("viui:ready", on_viui_ready, user),
+        ]);
+        let instance = Self { state, subscriptions };
+        instance.query_focus();
+        Ok(instance)
     }
 
     fn register(&self, host: Host) -> Result<(), String> {
-        let user = std::ptr::from_ref(self) as usize;
+        let user = Arc::as_ptr(&self.state) as usize;
         let cfg = host.config();
 
         let en_id = cfg
@@ -2385,6 +2515,11 @@ impl NativeMod for MenuMouseMod {
     }
 
     fn on_mouse(&self, buttons: u8, _dx: i32, _dy: i32, wheel: i32) -> bool {
+        let Some(_focus) = self.focus.enter() else {
+            // Track the physical baseline so a held button cannot become a fresh click.
+            self.prev_buttons.store(buttons, Ordering::Release);
+            return false;
+        };
         let prev = self.prev_buttons.swap(buttons, Ordering::AcqRel);
         let active = self.menu_active.load(Ordering::Acquire);
         self.left_held.store(buttons & 1 != 0, Ordering::Release);
@@ -2433,6 +2568,7 @@ impl NativeMod for MenuMouseMod {
     }
 
     fn overlay(&self, surface: &Overlay) {
+        let Some(_focus) = self.focus.enter() else { return };
         let show_hl = self.hover_highlight.load(Ordering::Acquire);
         let show_dbg = self.debug_overlay.load(Ordering::Acquire);
         let snap = *self.debug.lock().unwrap_or_else(|e| e.into_inner());
@@ -2513,7 +2649,8 @@ impl NativeMod for MenuMouseMod {
     }
 
     fn shutdown(&self) {
-        self.set_cursor(false);
+        self.unsubscribe();
+        self.hide_if_owned();
         self.release_active_key();
         self.host.log(LogLevel::Info, "menu-mouse stopped");
     }
@@ -3230,7 +3367,7 @@ extern "C" fn on_enabled_change(user: usize, _id: ConfigId, val: bool) {
         let m = unsafe { &*(user as *const MenuMouseMod) };
         m.enabled.store(val, Ordering::Release);
         if !val {
-            m.set_cursor(false);
+            m.hide_if_owned();
             m.release_active_key();
             let mut dbg = m.debug.lock().unwrap_or_else(|e| e.into_inner());
             dbg.active = false;
@@ -3305,7 +3442,7 @@ extern "C" fn on_toggle_action(user: usize, _id: ActionId) {
         let cfg_id = m.enabled_cfg.load(Ordering::Acquire);
         m.host.config().set_bool(cfg_id, next);
         if !next {
-            m.set_cursor(false);
+            m.hide_if_owned();
             m.release_active_key();
             let mut dbg = m.debug.lock().unwrap_or_else(|e| e.into_inner());
             dbg.active = false;
@@ -3316,12 +3453,63 @@ extern "C" fn on_toggle_action(user: usize, _id: ActionId) {
     }));
 }
 
-declare_mod!(MenuMouseMod);
+declare_mod!(MenuMouse);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fwui::FcKind;
+
+    #[test]
+    fn handoff_releases_one_held_key_and_discards_pending_input() {
+        let now = Instant::now();
+        let mut pulse = PulseState::default();
+        pulse.enqueue_drag_step(VK_LEFT, Duration::from_secs(1), Duration::ZERO);
+        assert_eq!(pulse.step(now), (None, Some(VK_LEFT)));
+        pulse.enqueue_wheel(2, Duration::ZERO, Duration::ZERO);
+        pulse.pending_accept = Some((now, VK_RETURN));
+        pulse.left_down_edge = true;
+        assert_eq!(pulse.cancel_all(), Some(VK_LEFT));
+        assert_eq!(pulse.cancel_all(), None);
+        assert!(!pulse.left_down_edge);
+        assert!(pulse.pending_accept.is_none());
+        assert_eq!(pulse.step(now), (None, None));
+    }
+
+    #[test]
+    fn focus_defaults_to_menu_mouse() {
+        let focus = Focus::default();
+        assert!(!focus.viui_has_focus.load(Ordering::Acquire));
+        assert!(focus.enter().is_some());
+    }
+
+    #[test]
+    fn acquisition_clears_input_once_and_release_resumes() {
+        let focus = Focus::default();
+        let scroll = ScrollInteraction::default();
+        let wheel = AtomicI32::new(3);
+        let now = Instant::now();
+        *scroll.smooth.lock().unwrap() = Some(SmoothScrollState {
+            state: 1, target_y: 100.0, current_y: 20.0, last_step: now,
+        });
+        *scroll.drag.lock().unwrap() = Some(ScrollbarDragState {
+            state: 1, grab_offset_y: 2.0, last_step: now,
+        });
+        *scroll.hover_lock.lock().unwrap() = Some(ScrollHoverLock {
+            until: now, anchor_ptr: (1.0, 2.0),
+        });
+        let mut resets = 0;
+        focus.update(true, &scroll, &wheel, || resets += 1);
+        assert!(focus.enter().is_none());
+        assert_eq!(wheel.load(Ordering::Acquire), 0);
+        assert!(scroll.smooth.lock().unwrap().is_none());
+        assert!(scroll.drag.lock().unwrap().is_none());
+        assert!(scroll.hover_lock.lock().unwrap().is_none());
+        focus.update(true, &scroll, &wheel, || resets += 1);
+        focus.update(false, &scroll, &wheel, || resets += 1);
+        assert_eq!(resets, 1);
+        assert!(focus.enter().is_some());
+    }
 
     #[test]
     fn track_press_glides_until_thumb_is_grabbed() {
@@ -3352,7 +3540,7 @@ mod tests {
         *scroll.hover_lock.lock().unwrap() = Some(ScrollHoverLock {
             until: now + Duration::from_secs(1), anchor_ptr: ptr,
         });
-        scroll.reset();
+        scroll.clear();
         let mut lock = scroll.hover_lock.lock().unwrap();
         assert!(!should_suppress_hover_focus(now, ptr, &mut lock, false, false, false));
     }
